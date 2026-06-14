@@ -1,0 +1,878 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NEON BEAT SHOOTER</title>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #000;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      overflow: hidden;
+    }
+    #gameCanvas {
+      display: block;
+      box-shadow: 0 0 40px #00ffff55, 0 0 80px #00ffff22;
+    }
+  </style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+// =============================================================
+//  NEON BEAT SHOOTER
+//  縦スクロール型リズムシューティングゲーム
+//  技術: HTML5 Canvas + Web Audio API (外部依存なし)
+// =============================================================
+(function () {
+  'use strict';
+
+  // ─────────────────────────────────────────────────────────
+  //  1. 定数
+  // ─────────────────────────────────────────────────────────
+  const W = 480, H = 720;          // キャンバスサイズ
+  const BPM         = 120;
+  const BEAT        = 60 / BPM;   // 1拍 = 0.5秒
+  const TOTAL_BEATS = 192;         // 96秒の楽曲
+  const FEVER_COMBO = 32;          // フィーバー発動コンボ数
+  const HP_MAX      = 100;
+
+  // リズム判定ウィンドウ（秒）
+  const WIN_PERFECT = 0.10;        // ±100ms
+  const WIN_GOOD    = 0.22;        // ±220ms
+
+  // カラーパレット（ネオン調）
+  const C = {
+    bg    : '#000014',
+    cyan  : '#00ffff',
+    pink  : '#ff00cc',
+    green : '#00ff88',
+    yellow: '#ffee00',
+    orange: '#ff8800',
+    grid  : '#001030',
+    white : '#ffffff',
+  };
+
+  // ─────────────────────────────────────────────────────────
+  //  2. キャンバス初期化
+  // ─────────────────────────────────────────────────────────
+  const canvas = document.getElementById('gameCanvas');
+  const ctx    = canvas.getContext('2d');
+  canvas.width  = W;
+  canvas.height = H;
+
+  // ─────────────────────────────────────────────────────────
+  //  3. ゲーム状態
+  // ─────────────────────────────────────────────────────────
+  const ST = { TITLE: 0, PLAY: 1, OVER: 2, RESULT: 3 };
+  let state = ST.TITLE;
+
+  let score, combo, maxCombo, hp, fever, feverBeats;
+  let judgeText, judgeTimer, beatPulse, lastBeatIdx;
+  let highScore = +localStorage.getItem('nbs_hi') || 0;
+
+  // ─────────────────────────────────────────────────────────
+  //  4. エンティティ配列
+  // ─────────────────────────────────────────────────────────
+  let pBullets  = [];  // 自機弾
+  let eBullets  = [];  // 敵弾
+  let enemies   = [];
+  let particles = [];
+
+  // ─────────────────────────────────────────────────────────
+  //  5. 自機
+  // ─────────────────────────────────────────────────────────
+  const P = { x: W / 2, y: H - 110, spd: 5, inv: 0 };
+
+  // ─────────────────────────────────────────────────────────
+  //  6. 入力処理
+  // ─────────────────────────────────────────────────────────
+  const keys = {};
+  addEventListener('keydown', e => {
+    if (!keys[e.code]) { keys[e.code] = true; onPress(e.code); }
+  });
+  addEventListener('keyup', e => delete keys[e.code]);
+
+  function onPress(code) {
+    const isShoot   = code === 'KeyJ' || code === 'Space';
+    const isConfirm = isShoot || code === 'Enter';
+
+    if (state === ST.TITLE  && isShoot)   { startGame(); return; }
+    if ((state === ST.OVER || state === ST.RESULT) && isConfirm) { state = ST.TITLE; return; }
+    if (state === ST.PLAY   && isShoot)   doShoot();
+  }
+
+  // ─────────────────────────────────────────────────────────
+  //  7. Web Audio API — プロシージャルBGM
+  //
+  //  外部音源ファイルは一切使用しない。
+  //  audioContext.currentTime で高精度にビートと同期する。
+  // ─────────────────────────────────────────────────────────
+  let AC, songStart, nextBeat, schedHandle;
+
+  /** AudioContext を初期化してドラムスケジューリングを開始 */
+  function initAudio() {
+    AC        = new (window.AudioContext || window.webkitAudioContext)();
+    songStart = AC.currentTime + 0.1;
+    nextBeat  = 0;
+    scheduleDrums();
+  }
+
+  /**
+   * Look-ahead スケジューラー。
+   * 200ms 先までノートを予約し、30ms ごとに再実行する。
+   * setInterval より音のズレが少ない（Web Audio API 推奨パターン）。
+   */
+  function scheduleDrums() {
+    while (nextBeat < TOTAL_BEATS) {
+      const t = songStart + nextBeat * BEAT;
+      if (t > AC.currentTime + 0.20) break;
+      scheduleBeat(t, nextBeat);
+      nextBeat++;
+    }
+    if (nextBeat < TOTAL_BEATS)
+      schedHandle = setTimeout(scheduleDrums, 30);
+  }
+
+  // ベースライン (A2 マイナー)
+  const BASS_LINE = [110, 110, 116.54, 103.83, 110, 110, 130.81, 116.54];
+  // リードメロ (A4 マイナー)
+  const LEAD_LINE = [440, 440, 523.25, 392, 440, 440, 587.33, 523.25];
+
+  function scheduleBeat(t, b) {
+    const bar = b >> 2, sub = b & 3;
+
+    kick(t);                                             // キック: 全ビート
+    if (sub === 1 || sub === 3) snare(t);               // スネア: 2拍・4拍目
+    hihat(t);                                            // ハット: 全ビート
+    if (bar >= 4)  hihat(t + BEAT * 0.5);               // オフビートハット (Aメロ〜)
+    if (bar >= 8)  bass(t, BASS_LINE[b % 8]);            // ベース (Bメロ〜)
+    if (bar >= 32) lead(t, LEAD_LINE[b % 8]);            // リード (サビ〜)
+  }
+
+  // ── 合成: キックドラム ────────────────────────────────────
+  function kick(t) {
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.frequency.setValueAtTime(150, t);
+    o.frequency.exponentialRampToValueAtTime(30, t + 0.18);
+    g.gain.setValueAtTime(0.9, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+    o.connect(g); g.connect(AC.destination);
+    o.start(t); o.stop(t + 0.28);
+  }
+
+  // ── 合成: スネアドラム ────────────────────────────────────
+  function snare(t) {
+    // ノイズ成分
+    const nb  = noise(0.15);
+    const ns  = AC.createBufferSource(); ns.buffer = nb;
+    const nf  = AC.createBiquadFilter(); nf.type = 'bandpass'; nf.frequency.value = 2000;
+    const ng  = AC.createGain();
+    ng.gain.setValueAtTime(0.35, t); ng.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+    ns.connect(nf); nf.connect(ng); ng.connect(AC.destination);
+    ns.start(t); ns.stop(t + 0.15);
+    // トーン成分
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.frequency.setValueAtTime(220, t); o.frequency.exponentialRampToValueAtTime(100, t + 0.07);
+    g.gain.setValueAtTime(0.25, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+    o.connect(g); g.connect(AC.destination);
+    o.start(t); o.stop(t + 0.07);
+  }
+
+  // ── 合成: ハイハット ──────────────────────────────────────
+  function hihat(t) {
+    const nb = noise(0.04);
+    const s  = AC.createBufferSource(); s.buffer = nb;
+    const f  = AC.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 9000;
+    const g  = AC.createGain();
+    g.gain.setValueAtTime(0.12, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.04);
+    s.connect(f); f.connect(g); g.connect(AC.destination);
+    s.start(t); s.stop(t + 0.04);
+  }
+
+  // ── 合成: ベースシンセ ────────────────────────────────────
+  function bass(t, freq) {
+    const o = AC.createOscillator(), f = AC.createBiquadFilter(), g = AC.createGain();
+    o.type = 'sawtooth'; o.frequency.value = freq;
+    f.type = 'lowpass'; f.frequency.value = 500;
+    g.gain.setValueAtTime(0.28, t); g.gain.exponentialRampToValueAtTime(0.001, t + BEAT * 0.9);
+    o.connect(f); f.connect(g); g.connect(AC.destination);
+    o.start(t); o.stop(t + BEAT);
+  }
+
+  // ── 合成: リードシンセ ────────────────────────────────────
+  function lead(t, freq) {
+    const o = AC.createOscillator(), f = AC.createBiquadFilter(), g = AC.createGain();
+    o.type = 'square'; o.frequency.value = freq;
+    f.type = 'lowpass'; f.frequency.value = 1800;
+    g.gain.setValueAtTime(0.12, t); g.gain.exponentialRampToValueAtTime(0.001, t + BEAT * 0.4);
+    o.connect(f); f.connect(g); g.connect(AC.destination);
+    o.start(t); o.stop(t + BEAT * 0.4);
+  }
+
+  // ── SE: ショット音 ────────────────────────────────────────
+  function sfxShoot() {
+    if (!AC || AC.state === 'closed') return;
+    const t = AC.currentTime;
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = 'square';
+    o.frequency.setValueAtTime(1200, t); o.frequency.exponentialRampToValueAtTime(400, t + 0.06);
+    g.gain.setValueAtTime(0.18, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
+    o.connect(g); g.connect(AC.destination);
+    o.start(t); o.stop(t + 0.06);
+  }
+
+  // ── SE: 爆発音 ────────────────────────────────────────────
+  function sfxExplosion() {
+    if (!AC || AC.state === 'closed') return;
+    const t  = AC.currentTime;
+    const nb = noise(0.12);
+    const s  = AC.createBufferSource(); s.buffer = nb;
+    const f  = AC.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 600;
+    const g  = AC.createGain();
+    g.gain.setValueAtTime(0.22, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+    s.connect(f); f.connect(g); g.connect(AC.destination);
+    s.start(t); s.stop(t + 0.12);
+  }
+
+  /** ホワイトノイズ AudioBuffer を生成 */
+  function noise(dur) {
+    const len = Math.ceil(AC.sampleRate * dur);
+    const buf = AC.createBuffer(1, len, AC.sampleRate);
+    const d   = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    return buf;
+  }
+
+  // ─────────────────────────────────────────────────────────
+  //  8. タイミングユーティリティ
+  //     ゲームループは requestAnimationFrame を使うが、
+  //     ビート計算は audioContext.currentTime ベースで高精度に行う
+  // ─────────────────────────────────────────────────────────
+  function elapsed()   { return AC ? Math.max(0, AC.currentTime - songStart) : 0; }
+  function beatFloat() { return elapsed() / BEAT; }
+
+  // ─────────────────────────────────────────────────────────
+  //  9. リズム判定
+  // ─────────────────────────────────────────────────────────
+  function judge() {
+    const bf  = beatFloat();
+    const off = Math.abs(bf - Math.round(bf)) * BEAT;  // 最近傍ビートからの秒数差
+    if (off <= WIN_PERFECT) return 'PERFECT';
+    if (off <= WIN_GOOD)    return 'GOOD';
+    return 'MISS';
+  }
+
+  // ─────────────────────────────────────────────────────────
+  //  10. スコア / コンボ / フィーバー
+  // ─────────────────────────────────────────────────────────
+  function multiplier() {
+    if (fever)       return 3.0;
+    if (combo >= 16) return 2.0;
+    if (combo >= 8)  return 1.5;
+    return 1.0;
+  }
+
+  function addCombo() {
+    combo++;
+    if (combo > maxCombo) maxCombo = combo;
+    if (!fever && combo >= FEVER_COMBO) { fever = true; feverBeats = 32; }
+  }
+
+  function resetCombo() { combo = 0; fever = false; }
+
+  // ─────────────────────────────────────────────────────────
+  //  11. ショット処理
+  // ─────────────────────────────────────────────────────────
+  function doShoot() {
+    const j = judge();
+    judgeText  = j;
+    judgeTimer = 50;
+
+    if (j === 'MISS') { resetCombo(); return; }
+
+    sfxShoot();
+
+    // フィーバー中は3WAYショット
+    if (fever) {
+      fireBullet(P.x, P.y, 0);
+      fireBullet(P.x, P.y, -18 * Math.PI / 180);
+      fireBullet(P.x, P.y,  18 * Math.PI / 180);
+    } else {
+      fireBullet(P.x, P.y, 0);
+    }
+
+    // Perfect 判定で HP 微回復
+    if (j === 'PERFECT') hp = Math.min(HP_MAX, hp + 2);
+  }
+
+  function fireBullet(x, y, angle) {
+    pBullets.push({ x, y, vx: Math.sin(angle) * 13, vy: -Math.cos(angle) * 13, w: 4, h: 14 });
+  }
+
+  // ─────────────────────────────────────────────────────────
+  //  12. 固定譜面 (enemy spawn timeline)
+  //
+  //  曲の進行（拍数）に合わせて敵を出現させるデータ配列。
+  //  形式: [beat, type, xFraction]
+  //    type 0: ストレート型 (緑・ダイヤモンド)
+  //    type 1: ジグザグ型   (ピンク・六角形)
+  //    type 2: 弾撃ち型     (黄・八角形)
+  //  xFraction: 0〜1 → 横位置 (0=左端, 1=右端)
+  // ─────────────────────────────────────────────────────────
+  const CHART = [];
+  (function buildChart() {
+    // イントロ (beat 0-63): 少量
+    const introX = [0.2, 0.5, 0.8, 0.3, 0.7];
+    for (let b = 8, i = 0; b < 64; b += 8, i++) {
+      CHART.push([b,     0, introX[i % introX.length]]);
+      CHART.push([b + 2, 0, 1 - introX[i % introX.length]]);
+      if (b % 16 === 0) CHART.push([b + 4, 1, 0.5]);
+    }
+
+    // Aメロ (beat 64-127): 中密度
+    const aX = [0.15, 0.35, 0.5, 0.65, 0.85];
+    for (let b = 64, i = 0; b < 128; b += 4, i++) {
+      CHART.push([b, i % 3 === 2 ? 2 : 0, aX[i % aX.length]]);
+      if (b % 8 === 0) CHART.push([b + 2, 1, aX[(i + 2) % aX.length]]);
+    }
+
+    // Bメロ (beat 128-159): 高密度
+    const bX = [0.1, 0.3, 0.5, 0.7, 0.9, 0.2, 0.4, 0.6, 0.8];
+    for (let b = 128, i = 0; b < 160; b += 2, i++) {
+      CHART.push([b,     0,         bX[i % bX.length]]);
+      CHART.push([b + 1, i%2?1:2,   bX[(i + 4) % bX.length]]);
+    }
+
+    // サビ/フィーバー帯 (beat 160-191): 大量
+    for (let b = 160; b < 192; b += 2) {
+      [0.1, 0.3, 0.5, 0.7, 0.9].forEach((x, ti) => {
+        CHART.push([b, ti % 3 === 0 ? 2 : ti % 2 === 0 ? 1 : 0, x]);
+      });
+    }
+
+    CHART.sort((a, b) => a[0] - b[0]);
+  })();
+
+  let chartIdx = 0;
+
+  function advanceChart() {
+    const bf = beatFloat();
+    while (chartIdx < CHART.length && CHART[chartIdx][0] <= bf) {
+      const [, type, xFrac] = CHART[chartIdx++];
+      spawnEnemy(type, xFrac);
+    }
+  }
+
+  function spawnEnemy(type, xFrac) {
+    enemies.push({
+      type,
+      x: xFrac * W,
+      y: -30,
+      shootTick: 0,
+      phase: Math.random() * Math.PI * 2,  // ジグザグの位相をずらす
+    });
+  }
+
+  // ─────────────────────────────────────────────────────────
+  //  13. パーティクル
+  // ─────────────────────────────────────────────────────────
+  function burst(x, y, color, n = 8) {
+    for (let i = 0; i < n; i++) {
+      const a   = (Math.PI * 2 / n) * i;
+      const spd = 2 + Math.random() * 3;
+      particles.push({
+        x, y,
+        vx: Math.cos(a) * spd, vy: Math.sin(a) * spd,
+        r: 2 + Math.random() * 2,
+        color,
+        life: 35 + Math.random() * 20,
+        maxLife: 55,
+      });
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────
+  //  14. ゲームフロー管理
+  // ─────────────────────────────────────────────────────────
+  function startGame() {
+    score = 0; combo = 0; maxCombo = 0; hp = HP_MAX;
+    fever = false; feverBeats = 0;
+    judgeText = ''; judgeTimer = 0; beatPulse = 0; lastBeatIdx = -1;
+    P.x = W / 2; P.y = H - 110; P.inv = 0;
+    pBullets = []; eBullets = []; enemies = []; particles = [];
+    chartIdx = 0;
+    state = ST.PLAY;
+    initAudio();
+  }
+
+  function endGame(win) {
+    clearTimeout(schedHandle);
+    if (AC) AC.close();
+    if (win) {
+      if (score > highScore) {
+        highScore = score;
+        localStorage.setItem('nbs_hi', highScore);
+      }
+      state = ST.RESULT;
+    } else {
+      state = ST.OVER;
+    }
+  }
+
+  function grade() {
+    if (score >= 60000) return 'S';
+    if (score >= 35000) return 'A';
+    if (score >= 20000) return 'B';
+    return 'C';
+  }
+
+  // ─────────────────────────────────────────────────────────
+  //  15. 更新ロジック（毎フレーム）
+  // ─────────────────────────────────────────────────────────
+  function update() {
+    if (state !== ST.PLAY) return;
+
+    // 曲終了でクリア
+    if (elapsed() >= TOTAL_BEATS * BEAT) { endGame(true); return; }
+
+    // ビート検出（フレームをまたいだ拍の変わり目）
+    const bi = Math.floor(beatFloat());
+    if (bi !== lastBeatIdx) {
+      lastBeatIdx = bi;
+      beatPulse = 1.0;
+      if (fever && --feverBeats <= 0) { fever = false; combo = 0; }
+    }
+    beatPulse = Math.max(0, beatPulse - 0.04);
+
+    // 譜面進行
+    advanceChart();
+
+    // ── 自機移動 ─────────────────────────────────────────
+    if (keys['KeyW']    || keys['ArrowUp'])    P.y = Math.max(20,   P.y - P.spd);
+    if (keys['KeyS']    || keys['ArrowDown'])  P.y = Math.min(H - 20, P.y + P.spd);
+    if (keys['KeyA']    || keys['ArrowLeft'])  P.x = Math.max(20,   P.x - P.spd);
+    if (keys['KeyD']    || keys['ArrowRight']) P.x = Math.min(W - 20, P.x + P.spd);
+    if (P.inv > 0) P.inv--;
+
+    // ── 自機弾の移動 ──────────────────────────────────────
+    pBullets = pBullets.filter(b => {
+      b.x += b.vx; b.y += b.vy;
+      return b.y > -20 && b.y < H + 20;
+    });
+
+    // ── 敵の移動・衝突判定 ────────────────────────────────
+    const hitBulletIdx = new Set(); // 命中した自機弾のインデックス
+
+    enemies = enemies.filter(e => {
+      // 移動パターン
+      switch (e.type) {
+        case 0: // ストレート: 直進
+          e.y += 2.5;
+          break;
+        case 1: // ジグザグ: サインカーブ
+          e.y += 1.8;
+          e.x += Math.sin(e.y * 0.025 + e.phase) * 2.2;
+          break;
+        case 2: // 弾撃ち: ゆっくり直進 + 定期的に自機へ弾発射
+          e.y += 1.5;
+          if (++e.shootTick >= 100) {  // ≒ 1.67秒 ≒ 3拍
+            e.shootTick = 0;
+            const dx = P.x - e.x, dy = P.y - e.y;
+            const d  = Math.hypot(dx, dy);
+            if (d > 0) eBullets.push({ x: e.x, y: e.y, vx: dx / d * 3.2, vy: dy / d * 3.2, r: 5 });
+          }
+          break;
+      }
+
+      // 自機弾との衝突チェック
+      let killed = false;
+      for (let i = 0; i < pBullets.length; i++) {
+        if (hitBulletIdx.has(i)) continue;
+        const b = pBullets[i];
+        if (Math.abs(b.x - e.x) < 22 && Math.abs(b.y - e.y) < 22) {
+          hitBulletIdx.add(i);
+          killed = true;
+          sfxExplosion();
+          burst(e.x, e.y, fever ? C.yellow : C.cyan);
+          score += Math.round(100 * multiplier());
+          addCombo();
+          break;
+        }
+      }
+      if (killed) return false;
+
+      // 自機との体当たり衝突
+      if (P.inv === 0 && Math.abs(e.x - P.x) < 22 && Math.abs(e.y - P.y) < 22) {
+        hp -= 10; P.inv = 90;
+        resetCombo();
+        burst(P.x, P.y, C.pink, 12);
+        if (hp <= 0) { hp = 0; endGame(false); }
+      }
+
+      return e.y < H + 40;
+    });
+
+    // 命中した自機弾を除去
+    pBullets = pBullets.filter((_, i) => !hitBulletIdx.has(i));
+
+    // ── 敵弾の移動・衝突判定 ──────────────────────────────
+    eBullets = eBullets.filter(b => {
+      b.x += b.vx; b.y += b.vy;
+      if (P.inv === 0 && Math.hypot(b.x - P.x, b.y - P.y) < 15) {
+        hp -= 15; P.inv = 90;
+        resetCombo();
+        burst(P.x, P.y, C.pink, 12);
+        if (hp <= 0) { hp = 0; endGame(false); }
+        return false;
+      }
+      return b.y < H + 20 && b.y > -20 && b.x > -20 && b.x < W + 20;
+    });
+
+    // ── パーティクル ──────────────────────────────────────
+    particles = particles.filter(p => {
+      p.x += p.vx; p.y += p.vy;
+      return --p.life > 0;
+    });
+
+    if (judgeTimer > 0) judgeTimer--;
+  }
+
+  // ─────────────────────────────────────────────────────────
+  //  16. 描画ヘルパー
+  // ─────────────────────────────────────────────────────────
+  function glow(color, blur = 15) { ctx.shadowColor = color; ctx.shadowBlur = blur; }
+  function noGlow()                { ctx.shadowBlur = 0; }
+
+  // ─────────────────────────────────────────────────────────
+  //  17. 描画（毎フレーム）
+  // ─────────────────────────────────────────────────────────
+  let gridScroll = 0;
+
+  function render() {
+    // 背景クリア
+    ctx.fillStyle = fever ? '#060018' : C.bg;
+    ctx.fillRect(0, 0, W, H);
+
+    // スクロールグリッド (サイバー空間感)
+    gridScroll = (gridScroll + (fever ? 3 : 1.5)) % 40;
+    ctx.strokeStyle = fever ? '#180040' : C.grid;
+    ctx.lineWidth = 1;
+    for (let x = 0; x < W; x += 40) {
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+    }
+    for (let y = -40 + gridScroll; y < H; y += 40) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+    }
+
+    // フィーバー時: ネオン水平ライン演出
+    if (fever) {
+      [C.pink, C.cyan, C.yellow].forEach((color, i) => {
+        const fy = ((H / 3) * i + Date.now() * 0.04 + gridScroll * 5) % H;
+        glow(color, 20 + beatPulse * 15);
+        ctx.strokeStyle = color + '55';
+        ctx.lineWidth = 2 + beatPulse * 2;
+        ctx.beginPath(); ctx.moveTo(0, fy); ctx.lineTo(W, fy); ctx.stroke();
+        noGlow();
+      });
+    }
+
+    // タイトル・ゲームオーバー・リザルト画面
+    if (state === ST.TITLE)  { renderTitle();  return; }
+    if (state === ST.OVER)   { renderOver();   return; }
+    if (state === ST.RESULT) { renderResult(); return; }
+
+    // ─────────────────────────────────────────────────────
+    //  プレイ中の描画
+    // ─────────────────────────────────────────────────────
+
+    // パーティクル
+    particles.forEach(p => {
+      ctx.globalAlpha = p.life / p.maxLife;
+      glow(p.color, 8);
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+      noGlow();
+    });
+    ctx.globalAlpha = 1;
+
+    // 敵弾
+    eBullets.forEach(b => {
+      glow(C.orange, 14);
+      ctx.fillStyle = C.orange;
+      ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2); ctx.fill();
+      noGlow();
+    });
+
+    // 敵 — ビートに合わせて脈動 (beatPulse で拡大)
+    const eScale = 1 + beatPulse * 0.20;
+    enemies.forEach(e => {
+      ctx.save();
+      ctx.translate(e.x, e.y);
+      ctx.scale(eScale, eScale);
+      const col = [C.green, C.pink, C.yellow][e.type];
+      glow(col, 20);
+
+      if (e.type === 0) {
+        // ストレート型: ダイヤモンド形
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.moveTo(0, -14); ctx.lineTo(11, 0);
+        ctx.lineTo(0, 14);  ctx.lineTo(-11, 0);
+        ctx.closePath(); ctx.fill();
+
+      } else if (e.type === 1) {
+        // ジグザグ型: 六角形
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        for (let i = 0; i < 6; i++) {
+          const a = Math.PI / 3 * i - Math.PI / 6;
+          i ? ctx.lineTo(Math.cos(a) * 12, Math.sin(a) * 12)
+            : ctx.moveTo(Math.cos(a) * 12, Math.sin(a) * 12);
+        }
+        ctx.closePath(); ctx.fill();
+
+      } else {
+        // 弾撃ち型: 八角形 (外枠のみ)
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2.5;
+        ctx.fillStyle = col + '44';
+        ctx.beginPath();
+        for (let i = 0; i < 8; i++) {
+          const a = Math.PI / 4 * i;
+          i ? ctx.lineTo(Math.cos(a) * 14, Math.sin(a) * 14)
+            : ctx.moveTo(Math.cos(a) * 14, Math.sin(a) * 14);
+        }
+        ctx.closePath(); ctx.stroke(); ctx.fill();
+      }
+
+      noGlow();
+      ctx.restore();
+    });
+
+    // 自機弾
+    pBullets.forEach(b => {
+      const bc = fever ? C.yellow : C.cyan;
+      glow(bc, 24);
+      ctx.fillStyle = bc;
+      ctx.fillRect(b.x - b.w / 2, b.y - b.h / 2, b.w, b.h);
+      noGlow();
+    });
+
+    // ビートリングインジケーター
+    //  ・1拍の中で半径が 80px → 20px に縮小
+    //  ・リングが最小のタイミング (phase≈1) がビートジャスト = 最大判定
+    const ringPhase = beatFloat() % 1;
+    const ringR     = 20 + (1 - ringPhase) * 60;  // 80→20
+    ctx.globalAlpha = 0.45 + beatPulse * 0.55;
+    const rc = fever ? C.yellow : C.cyan;
+    glow(rc, 12);
+    ctx.strokeStyle = rc;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(P.x, P.y, ringR, 0, Math.PI * 2); ctx.stroke();
+    noGlow();
+    ctx.globalAlpha = 1;
+
+    // 自機 (三角形の戦闘機シルエット)
+    if (P.inv % 6 < 3) {  // 無敵時間中は点滅
+      const pc = fever ? C.yellow : C.cyan;
+      glow(pc, 28);
+      ctx.fillStyle = pc;
+      ctx.beginPath();
+      ctx.moveTo(P.x, P.y - 20);
+      ctx.lineTo(P.x + 13, P.y + 13);
+      ctx.lineTo(P.x, P.y + 5);
+      ctx.lineTo(P.x - 13, P.y + 13);
+      ctx.closePath(); ctx.fill();
+      // エンジングロー
+      glow(C.pink, 14);
+      ctx.fillStyle = C.pink;
+      ctx.beginPath(); ctx.arc(P.x, P.y + 10, 5 + beatPulse * 2, 0, Math.PI * 2); ctx.fill();
+      noGlow();
+    }
+
+    // ─────────────────────────────────────────────────────
+    //  HUD (ヘッドアップディスプレイ)
+    // ─────────────────────────────────────────────────────
+
+    // HP バー
+    const hpColor = hp > 50 ? C.green : hp > 25 ? C.yellow : C.pink;
+    ctx.fillStyle = '#111'; ctx.fillRect(10, 8, W - 20, 12);
+    glow(hpColor, 6);
+    ctx.fillStyle = hpColor; ctx.fillRect(10, 8, (W - 20) * (hp / HP_MAX), 12);
+    ctx.strokeStyle = hpColor + '88'; ctx.lineWidth = 1; ctx.strokeRect(10, 8, W - 20, 12);
+    noGlow();
+    ctx.font = '9px "Courier New"'; ctx.fillStyle = '#556'; ctx.textAlign = 'left';
+    ctx.fillText('HP', 14, 18);
+
+    // スコア & ハイスコア
+    ctx.textAlign = 'right';
+    glow(C.cyan, 8);
+    ctx.font = 'bold 15px "Courier New"';
+    ctx.fillStyle = C.cyan;
+    ctx.fillText(`SCORE  ${score.toString().padStart(8, '0')}`, W - 10, 40);
+    noGlow();
+    ctx.font = '11px "Courier New"'; ctx.fillStyle = '#334455';
+    ctx.fillText(`BEST  ${highScore.toString().padStart(8, '0')}`, W - 10, 54);
+
+    // コンボ & 倍率
+    if (combo > 0) {
+      ctx.textAlign = 'left';
+      const cc = fever ? C.yellow : C.white;
+      const fs = Math.min(18, 12 + combo * 0.18);
+      glow(cc, 10);
+      ctx.font = `bold ${fs}px "Courier New"`;
+      ctx.fillStyle = cc;
+      ctx.fillText(`${combo} COMBO`, 10, 40);
+      ctx.font = '12px "Courier New"'; ctx.fillStyle = C.pink;
+      ctx.fillText(`×${multiplier().toFixed(1)}`, 10, 54);
+      noGlow();
+    }
+
+    // フィーバーバナー
+    if (fever) {
+      const fa = 0.7 + Math.sin(Date.now() / 80) * 0.3;
+      ctx.globalAlpha = fa;
+      glow(C.yellow, 30);
+      ctx.font = 'bold 24px "Courier New"';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = C.yellow;
+      ctx.fillText('★ FEVER TIME ★', W / 2, H / 2 - 100);
+      noGlow(); ctx.globalAlpha = 1;
+    }
+
+    // 判定テキスト (ショット時に一瞬表示)
+    if (judgeTimer > 0) {
+      ctx.globalAlpha = Math.min(1, judgeTimer / 12);
+      const jc = judgeText === 'PERFECT' ? C.yellow
+               : judgeText === 'GOOD'    ? C.cyan
+               : C.pink;
+      glow(jc, 14);
+      ctx.font = 'bold 19px "Courier New"';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = jc;
+      ctx.fillText(judgeText, P.x, P.y - 48);
+      noGlow(); ctx.globalAlpha = 1;
+    }
+
+    // 曲の進行バー (画面最下部)
+    const prog = Math.min(1, elapsed() / (TOTAL_BEATS * BEAT));
+    ctx.fillStyle = '#111'; ctx.fillRect(0, H - 4, W, 4);
+    glow(C.cyan, 5); ctx.fillStyle = C.cyan; ctx.fillRect(0, H - 4, W * prog, 4); noGlow();
+  }
+
+  // ─────────────────────────────────────────────────────────
+  //  タイトル画面
+  // ─────────────────────────────────────────────────────────
+  function renderTitle() {
+    ctx.textAlign = 'center';
+
+    glow(C.cyan, 40);
+    ctx.font = 'bold 44px "Courier New"';
+    ctx.fillStyle = C.cyan;
+    ctx.fillText('NEON BEAT', W / 2, H / 2 - 100);
+
+    glow(C.pink, 40);
+    ctx.fillStyle = C.pink;
+    ctx.fillText('SHOOTER', W / 2, H / 2 - 52);
+    noGlow();
+
+    ctx.font = '13px "Courier New"';
+    ctx.fillStyle = '#8899aa';
+    [
+      'MOVE: WASD  /  ARROW KEYS',
+      'SHOOT ON THE BEAT: J or SPACE',
+      'PERFECT = HP+2  |  MISS = COMBO RESET',
+      `${FEVER_COMBO} COMBO  →  FEVER TIME (3WAY + ×3)`,
+    ].forEach((t, i) => ctx.fillText(t, W / 2, H / 2 + 14 + i * 22));
+
+    if (Math.floor(Date.now() / 500) % 2 === 0) {
+      glow(C.yellow, 18);
+      ctx.font = 'bold 17px "Courier New"';
+      ctx.fillStyle = C.yellow;
+      ctx.fillText('[ J or SPACE to START ]', W / 2, H / 2 + 120);
+      noGlow();
+    }
+
+    ctx.font = '12px "Courier New"';
+    ctx.fillStyle = C.green;
+    ctx.fillText(`BEST: ${highScore.toString().padStart(8, '0')}`, W / 2, H / 2 + 158);
+  }
+
+  // ─────────────────────────────────────────────────────────
+  //  ゲームオーバー画面
+  // ─────────────────────────────────────────────────────────
+  function renderOver() {
+    ctx.textAlign = 'center';
+    glow(C.pink, 40);
+    ctx.font = 'bold 46px "Courier New"';
+    ctx.fillStyle = C.pink;
+    ctx.fillText('GAME OVER', W / 2, H / 2 - 60);
+    noGlow();
+    ctx.font = '16px "Courier New"'; ctx.fillStyle = C.white;
+    ctx.fillText(`SCORE:  ${score.toString().padStart(8, '0')}`, W / 2, H / 2 + 4);
+    ctx.fillText(`MAX COMBO: ${maxCombo}`, W / 2, H / 2 + 28);
+    if (Math.floor(Date.now() / 500) % 2 === 0) {
+      glow(C.cyan, 10);
+      ctx.font = '14px "Courier New"'; ctx.fillStyle = C.cyan;
+      ctx.fillText('Press J / SPACE / Enter  →  TITLE', W / 2, H / 2 + 82);
+      noGlow();
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────
+  //  リザルト画面
+  // ─────────────────────────────────────────────────────────
+  function renderResult() {
+    ctx.textAlign = 'center';
+    const g  = grade();
+    const gc = { S: C.yellow, A: C.cyan, B: C.green, C: C.white }[g];
+
+    glow(gc, 40);
+    ctx.font = 'bold 28px "Courier New"'; ctx.fillStyle = C.cyan;
+    ctx.fillText('STAGE CLEAR!', W / 2, H / 2 - 120);
+    ctx.font = 'bold 84px "Courier New"'; ctx.fillStyle = gc;
+    ctx.fillText(g, W / 2, H / 2 - 20);
+    noGlow();
+
+    ctx.font = '16px "Courier New"'; ctx.fillStyle = C.white;
+    ctx.fillText(`SCORE:  ${score.toString().padStart(8, '0')}`, W / 2, H / 2 + 56);
+    ctx.fillText(`MAX COMBO: ${maxCombo}`, W / 2, H / 2 + 80);
+
+    if (score >= highScore && score > 0) {
+      glow(C.yellow, 15);
+      ctx.fillStyle = C.yellow;
+      ctx.fillText('★ NEW HIGH SCORE! ★', W / 2, H / 2 + 108);
+      noGlow();
+    } else {
+      ctx.fillStyle = '#334455';
+      ctx.fillText(`BEST: ${highScore.toString().padStart(8, '0')}`, W / 2, H / 2 + 108);
+    }
+
+    if (Math.floor(Date.now() / 500) % 2 === 0) {
+      glow(C.cyan, 10);
+      ctx.font = '14px "Courier New"'; ctx.fillStyle = C.cyan;
+      ctx.fillText('Press J / SPACE / Enter  →  TITLE', W / 2, H / 2 + 160);
+      noGlow();
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────
+  //  18. メインループ
+  // ─────────────────────────────────────────────────────────
+  function loop() {
+    update();
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
